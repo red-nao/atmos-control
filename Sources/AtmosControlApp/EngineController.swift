@@ -412,6 +412,16 @@ final class EngineController {
     /// still choose Built-in Speakers or External Speakers explicitly in Full Control.
     private var automaticOutputType: OutputType { .headphones }
 
+    /// Re-anchor the process-tap aggregate when the render sink changes so the tap's
+    /// master clock always matches the active output device (e.g. speakers → AirPods).
+    private func rebindTapIfNeeded(for sinkID: AudioDeviceID?) throws {
+        guard captureMode == .processTap else { return }
+        let target = sinkID ?? SpatialEngine.currentDefaultOutput().id
+        let aggID = try tap.start(muted: true, outputDeviceID: target != kAudioObjectUnknown ? target : nil)
+        activeCaptureID = aggID
+        tapDiagnostics = tap.diagnostics
+    }
+
     /// Pick which real sink to route through. nil = follow the system default.
     /// Swaps the playback graph live when running (atmos-control stays the default).
     func selectOutput(_ dev: AudioOutputDevice?) {
@@ -419,11 +429,17 @@ final class EngineController {
         scheduleSave()
         if let d = dev { applyProfile(for: d.id) }
         if let d = dev { outputName = d.name; config.outputType = automaticOutputType }
+        resolveAlgorithm()
         guard isOn else { engine.config = config; return }
         engine.stop()
         engine.config = config
-        do { try engine.start(outputDeviceID: dev?.id, captureDeviceID: activeCaptureID); activeSinkID = dev?.id; lastError = nil }
-        catch { lastError = "\(error)"; powerOff() }
+        do {
+            try rebindTapIfNeeded(for: dev?.id)
+            try engine.start(outputDeviceID: dev?.id, captureDeviceID: activeCaptureID)
+            activeSinkID = dev?.id
+            lastError = nil
+            updateActivity()
+        } catch { lastError = "\(error)"; powerOff() }
     }
 
     // MARK: Device hot-swap
@@ -466,7 +482,7 @@ final class EngineController {
         if isOn && !bypassed && activeSinkID != cur.id { switchSink(to: cur.id) }
     }
 
-    /// Move the running graph to a different real sink (same capture source).
+    /// Move the running graph to a different real sink (same capture mode).
     private func switchSink(to id: AudioDeviceID) {
         guard isOn else { return }
         engine.stop()
@@ -477,6 +493,7 @@ final class EngineController {
         resolveAlgorithm()
         engine.config = config
         do {
+            try rebindTapIfNeeded(for: id)
             try engine.start(outputDeviceID: id, captureDeviceID: activeCaptureID)
             activeSinkID = id
             lastError = nil
@@ -498,8 +515,10 @@ final class EngineController {
         }
         engine.stop()
         config.outputType = automaticOutputType
+        resolveAlgorithm()
         engine.config = config
         do {
+            try rebindTapIfNeeded(for: fallback.id)
             try engine.start(outputDeviceID: fallback.id, captureDeviceID: activeCaptureID)
             activeSinkID = fallback.id
             outputName = fallback.name
@@ -569,10 +588,12 @@ final class EngineController {
 
     // MARK: Head-pose motion
 
-    /// Run head-pose updates only while on, head-tracking enabled, AND a surface visible.
-    /// (Real audio head-tracking is AUSpatialMixer property 3111 — independent of this.)
+    /// Run CMHeadphoneMotionManager ONLY while the Full Control window (which hosts the
+    /// RadarView visualization) is actually open. Opening/closing the menu-bar panel no
+    /// longer starts and stops a duplicate CoreMotion Bluetooth IMU session alongside
+    /// AUSpatialMixer's own internal head tracker (property 3111).
     private func syncMotion() {
-        if isOn && config.headTracking && anySurfaceVisible && motion.isAvailable {
+        if isOn && config.headTracking && settingsOnScreen && motion.isAvailable {
             motion.start()
         } else {
             motion.stop()
@@ -1428,13 +1449,18 @@ final class EngineController {
         return HRTFStatus(short: "Generic", long: "Generic — set AirPods with an Apple personalized profile as the system output", engaged: false)
     }
 
-    /// Head-tracking status (F14): Off (disabled) · Idle (enabled, not tracking) · Tracking
-    /// (enabled, engine running AND live pose). Never claim "Tracking" without live pose.
+    /// Head-tracking status: reflects AUSpatialMixer (3111) availability honestly without
+    /// needing CMHeadphoneMotionManager to be polling in the menu-bar popover.
     var headTrackStatus: String {
         guard config.headTracking else { return "Off" }
-        return (isOn && headPoseLive) ? "Tracking" : "Idle"
+        guard isOn else { return "Idle" }
+        if captureMode == .loopbackDriver { return "Unavailable" }
+        if headPoseLive || currentSinkIsAirPods { return "Active" }
+        return "Idle"
     }
-    var headTrackActive: Bool { config.headTracking && isOn && headPoseLive }
+    var headTrackActive: Bool {
+        config.headTracking && isOn && captureMode != .loopbackDriver && (headPoseLive || currentSinkIsAirPods)
+    }
 
     /// True when personalized HRTF (property 3116) can never engage in the current config, so
     /// the HRTF-mode picker should be disabled with a reason (F4).

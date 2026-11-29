@@ -91,20 +91,27 @@ final class RingBuffer {
     let channels: Int
     // C array of `channels` plane pointers, each kRingFrames floats.
     let planes: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+    // Per-channel last emitted sample (consumer RT thread only) for click-free underrun decay.
+    let lastSample: UnsafeMutablePointer<Float>
     // arm64 is weakly ordered: producer release-stores writeIdx after the buffer
     // writes; consumer acquire-loads it, so a bumped index implies visible samples.
     let writeIdx = Atomic<UInt64>(0)
     let readIdx  = Atomic<UInt64>(0)
-    // Consumer-side fill-target controller (loopback mode only — host clock vs sink
-    // clock drift). Set once on the setup thread before audio runs; the RT read()
-    // nudges the read index ±1 frame/block to hold the fill inside [driftLow, driftHigh].
+    // Consumer-side fill-target & jitter cushion parameters (set on setup thread before IO).
     var driftEnabled = false
-    var driftLow:  UInt64 = 0
-    var driftHigh: UInt64 = 0
+    var driftLow:   UInt64 = 0
+    var driftHigh:  UInt64 = 0
+    var targetFill: UInt64 = 1536
+    var maxFill:    UInt64 = 4096
+    // Consumer RT thread state (no cross-thread sharing).
+    var rebuildingCushion = false
+    var needFadeIn = false
 
     init(channels: Int) {
         self.channels = channels
         planes = .allocate(capacity: channels)
+        lastSample = .allocate(capacity: channels)
+        lastSample.initialize(repeating: 0, count: channels)
         var c = 0
         while c < channels {
             let p = UnsafeMutablePointer<Float>.allocate(capacity: Int(kRingFrames))
@@ -117,6 +124,7 @@ final class RingBuffer {
         var c = 0
         while c < channels { planes[c].deallocate(); c &+= 1 }
         planes.deallocate()
+        lastSample.deallocate()
     }
 
     @inline(__always)
@@ -128,11 +136,13 @@ final class RingBuffer {
     func reset() {
         writeIdx.store(0, ordering: .relaxed)
         readIdx.store(0, ordering: .relaxed)
+        rebuildingCushion = false
+        needFadeIn = false
+        lastSample.initialize(repeating: 0, count: channels)
     }
 
-    /// Prime the ring with `frames` of silence before the RT threads start, so the
-    /// first playback callbacks read primed samples instead of racing an empty ring.
-    /// Setup-thread only (no concurrent RT access).
+    /// Prime the ring with `frames` of silence and configure the jitter window before RT
+    /// threads start. Setup-thread only.
     func prefill(frames: UInt64) {
         let n = frames < (kRingFrames - 1) ? frames : (kRingFrames - 1)
         var c = 0
@@ -140,15 +150,16 @@ final class RingBuffer {
             let plane = planes[c]
             var i: UInt64 = 0
             while i < n { plane[Int(i)] = 0; i &+= 1 }
+            lastSample[c] = 0
             c &+= 1
         }
+        rebuildingCushion = false
+        needFadeIn = false
         readIdx.store(0, ordering: .relaxed)
         writeIdx.store(n, ordering: .releasing)
     }
 
-    // Fill-target controller (loopback only): remaining = fill after this block.
-    // Above the high water mark → discard 1 extra frame; below the low mark →
-    // re-read 1 frame next block. Single-frame nudge, raw pointer math, no alloc.
+    // Fill-target controller (unanchored loopback only): remaining = fill after this block.
     @inline(__always)
     func advanceFor(available: UInt64, toRead: UInt64) -> UInt64 {
         if driftEnabled {
@@ -186,61 +197,140 @@ final class RingBuffer {
     @inline(__always) @discardableResult
     func read(ch0 dst0: UnsafeMutablePointer<Float>, ch1 dst1: UnsafeMutablePointer<Float>,
               frameCount: UInt32) -> UInt32 {
-        let ri = readIdx.load(ordering: .relaxed)
+        var ri = readIdx.load(ordering: .relaxed)
         let wi = writeIdx.load(ordering: .acquiring)
-        let available = wi &- ri
+        var available = wi &- ri
         let want = UInt64(frameCount)
-        let toRead = want < available ? want : available
-        if toRead == 0 {
-            dst0.initialize(repeating: 0, count: Int(frameCount))
-            dst1.initialize(repeating: 0, count: Int(frameCount))
+        let cnt = Int(frameCount)
+
+        // Trim excessive startup / stall accumulation back to targetFill cleanly.
+        if available > maxFill && wi >= targetFill {
+            let newRi = wi &- max(targetFill, want)
+            ri = newRi
+            available = wi &- ri
+            readIdx.store(ri, ordering: .releasing)
+            rebuildingCushion = false
+            needFadeIn = true
+        }
+
+        // On underrun (or while refilling the safety cushion after one), hold off reading
+        // until `targetFill` frames have accumulated so we never stay pinned at zero margin,
+        // and smoothly decay the last sample to zero so there is no step click.
+        let required = rebuildingCushion ? max(targetFill, want) : want
+        if available < required {
+            rebuildingCushion = true
+            needFadeIn = true
+            var s0 = lastSample[0], s1 = lastSample[1]
+            var i = 0
+            while i < cnt {
+                s0 *= 0.90; s1 *= 0.90
+                if fabsf(s0) < 1e-6 { s0 = 0 }
+                if fabsf(s1) < 1e-6 { s1 = 0 }
+                dst0[i] = s0
+                dst1[i] = s1
+                i &+= 1
+            }
+            lastSample[0] = s0; lastSample[1] = s1
             return 0
         }
+        rebuildingCushion = false
+
         var i: UInt64 = 0
-        while i < toRead {
+        while i < want {
             let slot = Int((ri &+ i) & kRingMask)
             let di = Int(i)
             dst0[di] = planes[0][slot]
             dst1[di] = planes[1][slot]
             i &+= 1
         }
-        if toRead < want {
-            let rem = Int(frameCount) - Int(toRead)
-            (dst0 + Int(toRead)).initialize(repeating: 0, count: rem)
-            (dst1 + Int(toRead)).initialize(repeating: 0, count: rem)
+        if needFadeIn {
+            let ramp = cnt < 64 ? cnt : 64
+            if ramp > 0 {
+                let s0 = lastSample[0], s1 = lastSample[1]
+                let inv = 1.0 / Float(ramp)
+                var k = 0
+                while k < ramp {
+                    let g = Float(k + 1) * inv
+                    dst0[k] = s0 * (1.0 - g) + dst0[k] * g
+                    dst1[k] = s1 * (1.0 - g) + dst1[k] * g
+                    k &+= 1
+                }
+            }
+            needFadeIn = false
         }
-        readIdx.store(ri &+ advanceFor(available: available, toRead: toRead), ordering: .releasing)
-        return UInt32(toRead)
+        if cnt > 0 {
+            lastSample[0] = dst0[cnt - 1]
+            lastSample[1] = dst1[cnt - 1]
+        }
+        readIdx.store(ri &+ advanceFor(available: available, toRead: want), ordering: .releasing)
+        return frameCount
     }
 
     /// Consumer: stage `frameCount` frames of ALL N channels into caller-provided
     /// plane pointers `dst[0..<channels]` (surround staging). Playback RT thread only.
     @inline(__always) @discardableResult
     func readAll(into dst: UnsafeMutablePointer<UnsafeMutablePointer<Float>>, frameCount: UInt32) -> UInt32 {
-        let ri = readIdx.load(ordering: .relaxed)
+        var ri = readIdx.load(ordering: .relaxed)
         let wi = writeIdx.load(ordering: .acquiring)
-        let available = wi &- ri
+        var available = wi &- ri
         let want = UInt64(frameCount)
-        let toRead = want < available ? want : available
-        if toRead == 0 {
+        let cnt = Int(frameCount)
+
+        if available > maxFill && wi >= targetFill {
+            let newRi = wi &- max(targetFill, want)
+            ri = newRi
+            available = wi &- ri
+            readIdx.store(ri, ordering: .releasing)
+            rebuildingCushion = false
+            needFadeIn = true
+        }
+
+        let required = rebuildingCushion ? max(targetFill, want) : want
+        if available < required {
+            rebuildingCushion = true
+            needFadeIn = true
             var c = 0
-            while c < channels { dst[c].initialize(repeating: 0, count: Int(frameCount)); c &+= 1 }
+            while c < channels {
+                var s = lastSample[c]
+                let out = dst[c]
+                var i = 0
+                while i < cnt {
+                    s *= 0.90
+                    if fabsf(s) < 1e-6 { s = 0 }
+                    out[i] = s
+                    i &+= 1
+                }
+                lastSample[c] = s
+                c &+= 1
+            }
             return 0
         }
+        rebuildingCushion = false
+
+        let doFade = needFadeIn
+        let ramp = cnt < 64 ? cnt : 64
+        let inv: Float = ramp > 0 ? (1.0 / Float(ramp)) : 1.0
         var c = 0
         while c < channels {
             let plane = planes[c]
             let out = dst[c]
             var i: UInt64 = 0
-            while i < toRead { out[Int(i)] = plane[Int((ri &+ i) & kRingMask)]; i &+= 1 }
-            if toRead < want {
-                let rem = Int(frameCount) - Int(toRead)
-                (out + Int(toRead)).initialize(repeating: 0, count: rem)
+            while i < want { out[Int(i)] = plane[Int((ri &+ i) & kRingMask)]; i &+= 1 }
+            if doFade && ramp > 0 {
+                let s = lastSample[c]
+                var k = 0
+                while k < ramp {
+                    let g = Float(k + 1) * inv
+                    out[k] = s * (1.0 - g) + out[k] * g
+                    k &+= 1
+                }
             }
+            if cnt > 0 { lastSample[c] = out[cnt - 1] }
             c &+= 1
         }
-        readIdx.store(ri &+ advanceFor(available: available, toRead: toRead), ordering: .releasing)
-        return UInt32(toRead)
+        needFadeIn = false
+        readIdx.store(ri &+ advanceFor(available: available, toRead: want), ordering: .releasing)
+        return frameCount
     }
 }
 

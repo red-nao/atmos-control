@@ -490,14 +490,19 @@ public final class SpatialEngine: @unchecked Sendable {
             teardown(); throw SpatialEngineError.setupFailed("playback init")
         }
 
-        // Prime the ring + arm the fill-target controller before the RT threads start.
-        let bufFrames = deviceBufferFrameSize(outID)
-        ctx.ring.prefill(frames: UInt64(2 * bufFrames))
+        // Prime the ring with a ~32 ms jitter cushion before the RT threads start so
+        // Bluetooth head-tracking / IMU packet bursts never starve the reader.
+        let bufFrames = max(deviceBufferFrameSize(outID), 256)
+        let targetFill = max(UInt64(3 * bufFrames), 1536)
+        ctx.ring.targetFill = targetFill
+        ctx.ring.maxFill    = max(UInt64(8 * bufFrames), 4096)
+        ctx.ring.prefill(frames: targetFill)
         if isLoopbackCapture {
             // Loopback: virtual-driver host clock vs sink clock drift → hold the fill
-            // inside ~1…3 device buffers. Tap mode is clock-coherent, so left OFF.
-            ctx.ring.driftLow  = UInt64(bufFrames)
-            ctx.ring.driftHigh = UInt64(3 * bufFrames)
+            // inside ~2…4 device buffers. Clock-locked tap aggregates run on the sink's
+            // own hardware clock, so sample-drop drift nudging stays OFF there.
+            ctx.ring.driftLow  = UInt64(2 * bufFrames)
+            ctx.ring.driftHigh = UInt64(4 * bufFrames)
             ctx.ring.driftEnabled = true
         }
 
@@ -802,7 +807,6 @@ public final class SpatialEngine: @unchecked Sendable {
     }
 
     private func applyReverbParams(mixer: AudioUnit) {
-        guard reverbActive else { return }
         let buses: [AudioUnitElement]
         if config.sourceMode.isDualPoint {
             buses = [0, 1]
@@ -813,33 +817,102 @@ public final class SpatialEngine: @unchecked Sendable {
         } else {
             buses = [0]
         }
+        let blend: Float = reverbActive ? config.reverbBlend : 0
         for e in buses {
-            AudioUnitSetParameter(mixer, kParamReverbBlend, kAudioUnitScope_Input, e, AudioUnitParameterValue(config.reverbBlend), 0)
+            AudioUnitSetParameter(mixer, kParamReverbBlend, kAudioUnitScope_Input, e, AudioUnitParameterValue(blend), 0)
         }
-        AudioUnitSetParameter(mixer, kParamGlobalReverbGain, kAudioUnitScope_Global, 0, AudioUnitParameterValue(config.globalReverbGain), 0)
+        if reverbActive {
+            AudioUnitSetParameter(mixer, kParamGlobalReverbGain, kAudioUnitScope_Global, 0, AudioUnitParameterValue(config.globalReverbGain), 0)
+        }
     }
 
-    /// Apply a new config. Properties that require a graph rebuild (output type,
-    /// HRTF mode, algorithm, source mode, head tracking) trigger a stop/start when
-    /// running; live params (az/el/distance/gain) apply immediately.
+    /// Push non-structural AUSpatialMixer property changes live without stopping HAL IO.
+    /// Avoiding teardown/restart on AirPods prevents Bluetooth head-tracking renegotiation
+    /// stalls, ring-buffer starvation, and temporary pitch warps when switching presets or
+    /// toggling head tracking / algorithm / reverb.
+    private func applyLiveMixerProperties(mixer: AudioUnit, from old: SpatialConfig, to new: SpatialConfig) {
+        let mode = new.sourceMode
+        let busCount = mode.inputBusCount
+        let bed = mode.isBed
+        let surround = mode.isSurround
+
+        if new.outputType != old.outputType {
+            var outType = new.outputType.rawValue
+            let st = AudioUnitSetProperty(mixer, kPropOutputType, kAudioUnitScope_Global, 0,
+                                          &outType, UInt32(MemoryLayout<UInt32>.size))
+            if st != noErr {
+                AudioUnitSetProperty(mixer, kPropOutputType, kAudioUnitScope_Input, 0,
+                                     &outType, UInt32(MemoryLayout<UInt32>.size))
+            }
+        }
+        if new.headTracking != old.headTracking {
+            setU32(mixer, kPropEnableHeadTracking, scope: kAudioUnitScope_Global, element: 0,
+                   value: new.headTracking ? 1 : 0, label: "live EnableHeadTracking")
+        }
+        if new.hrtfMode != old.hrtfMode {
+            setU32(mixer, kPropPersonalizedHRTFMode, scope: kAudioUnitScope_Global, element: 0,
+                   value: new.hrtfMode.rawValue, label: "live PersonalizedHRTFMode")
+        }
+
+        let algoChanged = new.algorithm != old.algorithm
+        let flagsChanged = new.interauralDelay != old.interauralDelay || new.distanceAttenuation != old.distanceAttenuation
+        let distParamsChanged = new.distanceRef != old.distanceRef || new.distanceMax != old.distanceMax || new.distanceMaxAtten != old.distanceMaxAtten
+        let curveChanged = new.attenuationCurve != old.attenuationCurve
+
+        if algoChanged || flagsChanged || distParamsChanged || curveChanged {
+            var renderFlags: UInt32 = 0
+            if new.interauralDelay { renderFlags |= kRenderFlagInterAuralDelay }
+            if new.distanceAttenuation { renderFlags |= kRenderFlagDistanceAtten }
+            var dp = DistanceParams(referenceDistance: new.distanceRef,
+                                    maxDistance: new.distanceMax,
+                                    maxAttenuation: new.distanceMaxAtten)
+            for bus in 0..<busCount {
+                let isLFE = (surround || mode.isUpmix) && Int(bus) == kAtmos714LFEChannel
+                let spatializedPoint = !bed && !isLFE
+                if algoChanged {
+                    setU32(mixer, kAudioUnitProperty_SpatializationAlgorithm, scope: kAudioUnitScope_Input,
+                           element: bus, value: new.algorithm.rawValue, label: "live Algorithm[\(bus)]")
+                }
+                if spatializedPoint {
+                    if flagsChanged {
+                        setU32(mixer, kPropRenderingFlags, scope: kAudioUnitScope_Input, element: bus,
+                               value: renderFlags, label: "live RenderingFlags[\(bus)]")
+                    }
+                    if distParamsChanged {
+                        AudioUnitSetProperty(mixer, kPropDistanceParams, kAudioUnitScope_Input, bus,
+                                             &dp, UInt32(MemoryLayout<DistanceParams>.size))
+                    }
+                    if curveChanged {
+                        setU32(mixer, kPropAttenuationCurve, scope: kAudioUnitScope_Input, element: bus,
+                               value: new.attenuationCurve.rawValue, label: "live AttenuationCurve[\(bus)]")
+                    }
+                }
+            }
+        }
+
+        let oldRevActive = old.reverbEnabled && old.algorithm != .useOutputType
+        let newRevActive = new.reverbEnabled && new.algorithm != .useOutputType
+        if newRevActive != oldRevActive {
+            setU32(mixer, kPropUsesInternalReverb, scope: kAudioUnitScope_Global, element: 0,
+                   value: newRevActive ? 1 : 0, label: "live UsesInternalReverb")
+        }
+        if newRevActive && (new.reverbRoomType != old.reverbRoomType || !oldRevActive) {
+            setU32(mixer, kPropReverbRoomType, scope: kAudioUnitScope_Global, element: 0,
+                   value: new.reverbRoomType.rawValue, label: "live ReverbRoomType")
+        }
+        if algoChanged || new.hrtfMode != old.hrtfMode || new.outputType != old.outputType {
+            pollTick = 0   // refresh personalized HRTF (3116) status on the next UI poll
+        }
+    }
+
+    /// Apply a new config. Only topology changes that alter the bus count, mixer presence,
+    /// or STFT buffer size rebuild the graph; all AUSpatialMixer properties (head tracking,
+    /// algorithm, reverb, distance model, source staging) update live without stopping IO.
     public func reconfigure(_ newConfig: SpatialConfig) throws {
         let needsRebuild = isRunning && (
             newConfig.spatialize != config.spatialize ||
             newConfig.sourceMode != config.sourceMode ||
-            newConfig.upmix.fftSize != config.upmix.fftSize ||
-            newConfig.upmix.layout != config.upmix.layout ||
-            newConfig.outputType != config.outputType ||
-            newConfig.hrtfMode != config.hrtfMode ||
-            newConfig.algorithm != config.algorithm ||
-            newConfig.headTracking != config.headTracking ||
-            newConfig.interauralDelay != config.interauralDelay ||
-            newConfig.distanceAttenuation != config.distanceAttenuation ||
-            newConfig.attenuationCurve != config.attenuationCurve ||
-            newConfig.distanceRef != config.distanceRef ||
-            newConfig.distanceMax != config.distanceMax ||
-            newConfig.distanceMaxAtten != config.distanceMaxAtten ||
-            newConfig.reverbEnabled != config.reverbEnabled ||
-            newConfig.reverbRoomType != config.reverbRoomType)
+            (newConfig.sourceMode.isUpmix && newConfig.upmix.fftSize != config.upmix.fftSize))
         if needsRebuild {
             let out = outputDeviceID
             let cap = startedCaptureID   // preserve the capture source (tap aggregate vs loopback)
@@ -847,11 +920,16 @@ public final class SpatialEngine: @unchecked Sendable {
             config = newConfig
             try start(outputDeviceID: out, captureDeviceID: cap)
         } else {
+            let prev = config
             config = newConfig
             equalizer?.apply(config.eq, sampleRate: activeSampleRate)
             surroundEqualizer?.update(config.eq)
             upmixer?.update(config.upmix)
-            if let mixer = ctx?.spatialMixer { applySourceParams(mixer: mixer); applyReverbParams(mixer: mixer) }
+            if let mixer = ctx?.spatialMixer {
+                applyLiveMixerProperties(mixer: mixer, from: prev, to: config)
+                applySourceParams(mixer: mixer)
+                applyReverbParams(mixer: mixer)
+            }
         }
     }
 }

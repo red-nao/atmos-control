@@ -36,17 +36,18 @@ import Foundation
 // MARK: - Aggregate topology
 
 public enum TapAggregateMode: String, Sendable {
-    case tapOnly
     case anchored
+    case tapOnly
 
-    /// Environment variable wins over the user default; default is `.tapOnly`.
-    public static func configured() -> TapAggregateMode {
+    /// Explicit override via env var or user default (`anchored` | `tapOnly`), else `nil`
+    /// so `ProcessTap.start` can pick the safest clock-synchronized mode per sink.
+    public static func explicitOverride() -> TapAggregateMode? {
         let raw = ProcessInfo.processInfo.environment["ATMOS_TAP_AGGREGATE"]
             ?? UserDefaults.standard.string(forKey: "tapAggregate")
         switch raw?.lowercased() {
-        case "anchored":          return .anchored
+        case "anchored":            return .anchored
         case "taponly", "tap-only": return .tapOnly
-        default:                  return .tapOnly
+        default:                    return nil
         }
     }
 
@@ -116,7 +117,10 @@ public final class ProcessTap {
     /// Whether `.mutedWhenTapped` was actually applied.
     public private(set) var muteApplied = false
     /// Which aggregate topology ended up being used.
-    public private(set) var aggregateMode: TapAggregateMode = .tapOnly
+    public private(set) var aggregateMode: TapAggregateMode = .anchored
+    /// True when the aggregate's master clock is locked directly to the output sink with
+    /// sub-tap ASRC disabled (eliminates Bluetooth head-tracking pitch warp).
+    public private(set) var clockSynchronized = false
     /// Input channel count the created aggregate exposes (2 = just the tap, as expected).
     public private(set) var aggregateInputChannels = 0
     /// Human-readable trace of what happened during the last `start()`.
@@ -176,18 +180,27 @@ public final class ProcessTap {
         let uid = ProcessTap.tapUID(tap) ?? desc.uuid.uuidString
         guard !uid.isEmpty else { destroy(); throw ProcessTapError.tapUIDUnavailable }
 
-        // ── 3. Aggregate device (with automatic topology fallback) ───────────────
-        let preferred = TapAggregateMode.configured()
+        // ── 3. Aggregate device (clock-locked to output sink when safe) ──────────
+        // On macOS, AirPods expose two separate devices (`:output` with 0 input channels
+        // @ 48 kHz, and `:input` @ 24 kHz). Anchoring the tap aggregate's master clock to
+        // an output-only sink (`sinkInputs == 0`) with `DriftCompensation = false` locks
+        // the tap, aggregate, and playback unit to the exact same Bluetooth clock without
+        // engaging any mic stream or ASRC resampler — preventing pitch warps and dropouts
+        // when AirPods IMU head-tracking packets jitter the Bluetooth link.
+        let sinkInputs = outputDeviceID.map { deviceChannelCount($0, scope: kAudioObjectPropertyScopeInput) } ?? 0
         let anchorUID = outputDeviceID.map { deviceUID($0) }.flatMap { $0.isEmpty ? nil : $0 }
+        let canSafelyAnchor = (anchorUID != nil) && (sinkInputs == 0)
+        let preferred: TapAggregateMode = TapAggregateMode.explicitOverride()
+            ?? (canSafelyAnchor ? .anchored : .tapOnly)
 
-        if let agg = try? buildAggregate(mode: preferred, tapUID: uid, anchorUID: anchorUID) {
+        if let agg = try? buildAggregate(mode: preferred, tapUID: uid, anchorUID: anchorUID, sinkInputs: sinkInputs) {
             aggregateID = agg
             aggregateMode = preferred
             return agg
         }
         note("falling back to the \(preferred.other.rawValue) aggregate topology")
         do {
-            let agg = try buildAggregate(mode: preferred.other, tapUID: uid, anchorUID: anchorUID)
+            let agg = try buildAggregate(mode: preferred.other, tapUID: uid, anchorUID: anchorUID, sinkInputs: sinkInputs)
             aggregateID = agg
             aggregateMode = preferred.other
             return agg
@@ -202,13 +215,17 @@ public final class ProcessTap {
     // MARK: Aggregate construction
 
     /// Create + validate one aggregate topology. Destroys it again (and throws) when it
-    /// comes up with no input channels, so the caller can try the other topology.
-    private func buildAggregate(mode: TapAggregateMode, tapUID: String, anchorUID: String?) throws -> AudioDeviceID {
+    /// comes up with unusable input channels, so the caller can try the other topology.
+    private func buildAggregate(mode: TapAggregateMode, tapUID: String, anchorUID: String?, sinkInputs: Int) throws -> AudioDeviceID {
         let useAnchor = (mode == .anchored) && (anchorUID != nil)
         if mode == .anchored && anchorUID == nil {
             note("anchored mode requested but no output device UID available")
             throw ProcessTapError.createAggregateFailed(kAudioHardwareIllegalOperationError)
         }
+        // When anchored to the active output sink, the tapped apps, this aggregate, and our
+        // playback unit all share that sink's hardware clock → disable SubTap ASRC so
+        // Bluetooth head-tracking timestamp jitter never causes temporary pitch shifts.
+        let lockClock = useAnchor && (sinkInputs == 0)
 
         var dict: [String: Any] = [
             kAudioAggregateDeviceNameKey as String:         "atmos-control-tap",
@@ -218,14 +235,18 @@ public final class ProcessTap {
             kAudioAggregateDeviceTapAutoStartKey as String: true,
             kAudioAggregateDeviceTapListKey as String: [[
                 kAudioSubTapUIDKey as String:               tapUID,
-                kAudioSubTapDriftCompensationKey as String: true,
+                kAudioSubTapDriftCompensationKey as String: !lockClock,
             ]],
         ]
         if useAnchor, let anchorUID {
-            dict[kAudioAggregateDeviceMainSubDeviceKey as String]  = anchorUID
-            dict[kAudioAggregateDeviceSubDeviceListKey as String]  = [[kAudioSubDeviceUIDKey as String: anchorUID]]
+            dict[kAudioAggregateDeviceMainSubDeviceKey as String] = anchorUID
+            dict[kAudioAggregateDeviceClockDeviceKey as String]   = anchorUID
+            dict[kAudioAggregateDeviceSubDeviceListKey as String] = [[
+                kAudioSubDeviceUIDKey as String:               anchorUID,
+                kAudioSubDeviceDriftCompensationKey as String: false,
+            ]]
         } else {
-            dict[kAudioAggregateDeviceSubDeviceListKey as String]  = []
+            dict[kAudioAggregateDeviceSubDeviceListKey as String] = []
         }
 
         var agg = AudioDeviceID(kAudioObjectUnknown)
@@ -237,11 +258,15 @@ public final class ProcessTap {
 
         let inputs = deviceChannelCount(agg, scope: kAudioObjectPropertyScopeInput)
         aggregateInputChannels = inputs
-        note("aggregate (\(mode.rawValue)) created: device \(agg), \(inputs) input channel(s)")
-        guard inputs >= 2 else {
-            note("aggregate (\(mode.rawValue)) has no usable input — discarding it")
+        clockSynchronized = lockClock && (inputs == 2)
+        note("aggregate (\(mode.rawValue), clockSync=\(clockSynchronized)) created: device \(agg), \(inputs) input channel(s)")
+        // If an anchored device unexpectedly injected extra mic channels, reject it so the
+        // fallback cleanly switches to `.tapOnly` unless explicitly forced.
+        if inputs < 2 || (useAnchor && TapAggregateMode.explicitOverride() != .anchored && inputs != 2) {
+            note("aggregate (\(mode.rawValue)) has \(inputs) input channels (expected 2) — discarding it")
             AudioHardwareDestroyAggregateDevice(agg)
             aggregateInputChannels = 0
+            clockSynchronized = false
             throw ProcessTapError.aggregateHasNoInput
         }
         if inputs > 2 {
@@ -261,6 +286,7 @@ public final class ProcessTap {
             tapID = AudioObjectID(kAudioObjectUnknown)
         }
         aggregateInputChannels = 0
+        clockSynchronized = false
         muteApplied = false
     }
 
