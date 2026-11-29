@@ -412,10 +412,12 @@ final class EngineController {
     /// still choose Built-in Speakers or External Speakers explicitly in Full Control.
     private var automaticOutputType: OutputType { .headphones }
 
-    /// Re-anchor the process-tap aggregate when the render sink changes so the tap's
-    /// master clock always matches the active output device (e.g. speakers → AirPods).
+    /// Ensure a live process-tap aggregate exists for `sinkID`. A `.tapOnly` global tap is
+    /// device-independent and stays up across sink switches; only recreate it when none is
+    /// active yet or when running in `.anchored` topology.
     private func rebindTapIfNeeded(for sinkID: AudioDeviceID?) throws {
         guard captureMode == .processTap else { return }
+        guard !tap.isActive || tap.aggregateMode == .anchored else { return }
         let target = sinkID ?? SpatialEngine.currentDefaultOutput().id
         let aggID = try tap.start(muted: true, outputDeviceID: target != kAudioObjectUnknown ? target : nil)
         activeCaptureID = aggID
@@ -512,6 +514,12 @@ final class EngineController {
             lastError = "Output device disconnected — engine stopped."
             powerOff()
             return
+        }
+        // Unplugging headphones when BlackHole / atmos-control is installed can make macOS
+        // auto-pick that virtual loopback as DefaultOutputDevice; in tap mode, rescue the
+        // default onto our real fallback sink so apps don't render into a dead loopback.
+        if captureMode == .processTap && SpatialEngine.isLoopbackDevice(SpatialEngine.currentDefaultOutput().id) {
+            SpatialEngine.setDefaultOutput(fallback.id)
         }
         engine.stop()
         config.outputType = automaticOutputType
@@ -660,8 +668,18 @@ final class EngineController {
         let current = SpatialEngine.currentDefaultOutput()
         // Render to the current default (where 3116 keys) unless the user picked a sink.
         let real: AudioOutputDevice?
-        if let sel = selectedOutputID, let d = devices.first(where: { $0.id == sel }) { real = d }
-        else { real = devices.first(where: { $0.id == current.id }) ?? devices.first(where: { $0.isAirPods }) }
+        if let sel = selectedOutputID, let d = devices.first(where: { $0.id == sel }) {
+            real = d
+        } else {
+            real = devices.first(where: { $0.id == current.id })
+                ?? devices.first(where: { $0.isAirPods })
+                ?? devices.first
+        }
+        // Rescue a system default that macOS accidentally left on a virtual loopback (e.g.
+        // BlackHole 16ch after unplugging headphones) so apps don't play into a dead sink.
+        if SpatialEngine.isLoopbackDevice(current.id), let r = real {
+            SpatialEngine.setDefaultOutput(r.id)
+        }
 
         do {
             // Hand the tap the sink we are about to render to: it is used to prime our HAL
@@ -1274,7 +1292,10 @@ final class EngineController {
         // Capture stalled while output keeps running: the tap/loopback source died, so the
         // graph is faithfully rendering an empty ring. Give this one longer (10 s) — a
         // sub-device can take its time coming back on its own after a device change.
-        if io.captured == lastIO.captured && io.played != lastIO.played {
+        // In process-tap mode, `TapAutoStart` intentionally parks capture IO whenever no
+        // other app is outputting audio, so only count a stall when audio output is active.
+        let expectCaptureFlow = (captureMode == .loopbackDriver) || SpatialEngine.anyOtherProcessRunningOutput()
+        if io.captured == lastIO.captured && io.played != lastIO.played && expectCaptureFlow {
             captureStallTicks += 1
             if captureStallTicks >= 5 { recoverFromStall("capture"); return }
         } else {
@@ -1286,7 +1307,7 @@ final class EngineController {
         if io.played != lastIO.played && io.captured != lastIO.captured {
             healthyTicks += 1
             if healthyTicks >= 15 { healthyTicks = 0; watchdogRecoveries = 0 }
-        } else {
+        } else if expectCaptureFlow || io.played == lastIO.played {
             healthyTicks = 0
         }
     }
@@ -1301,7 +1322,21 @@ final class EngineController {
         }
         watchdogRecoveries += 1
         do {
-            try engine.restartInPlace()
+            if captureMode == .processTap {
+                // Recreate the tap + aggregate as well: restarting only the AUHALs on a
+                // wedged tap aggregate leaves capture stalled across all three retries.
+                let sink = selectedOutputID ?? activeSinkID
+                engine.stop()
+                let aggID = try tap.start(muted: true, outputDeviceID: sink)
+                activeCaptureID = aggID
+                tapDiagnostics = tap.diagnostics
+                tapWarning = tap.selfExcluded ? nil
+                    : "Could not exclude this app from the tap, so muting is off — you may hear the "
+                    + "original audio alongside the spatialized one. Restart the app."
+                try engine.start(outputDeviceID: sink, captureDeviceID: aggID)
+            } else {
+                try engine.restartInPlace()
+            }
             lastIO = engine.ioCounters()
             healthyTicks = 0
             lastError = "Audio stalled (\(side)) — the engine restarted itself."
@@ -1384,6 +1419,12 @@ final class EngineController {
             if silentCaptureSuspected { silentCaptureSuspected = false }
             silenceProbe?.invalidate()
             silenceProbe = nil
+            return
+        }
+        // Only count silent intervals while another app is actually outputting audio —
+        // an idle Mac with nothing playing should not show a warning after 10 s.
+        guard SpatialEngine.anyOtherProcessRunningOutput() else {
+            silenceTicks = 0
             return
         }
         silenceTicks += 1

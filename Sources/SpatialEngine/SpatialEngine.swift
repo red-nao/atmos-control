@@ -209,7 +209,8 @@ public final class SpatialEngine: @unchecked Sendable {
     private var equalizer: EqualizerUnit?
     private var surroundEqualizer: SurroundEqualizer?
     private var upmixer: STFTUpmixer?
-    private var activeSampleRate: Double = 48_000     // capture rate of the running graph
+    private var activeSampleRate: Double = 48_000         // capture input rate of the running graph
+    private var activeOutputSampleRate: Double = 48_000   // playback sink nominal rate of the running graph
     private var outputDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
     private var startedCaptureID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)  // capture device resolved at start()
     private var rateListeners: [(device: AudioDeviceID, block: AudioObjectPropertyListenerBlock)] = []
@@ -298,6 +299,12 @@ public final class SpatialEngine: @unchecked Sendable {
         return allDeviceIDs().first { deviceUID($0) == uid }
     }
 
+    /// True when at least one HAL client process other than our own is actively running
+    /// audio output IO (`kAudioProcessPropertyIsRunningOutput`).
+    public static func anyOtherProcessRunningOutput() -> Bool {
+        anyOtherProcessRunningAudioOutput()
+    }
+
     // MARK: Lifecycle
 
     /// Build + start the graph. `outputDeviceID` is the real sink (nil = current default).
@@ -320,13 +327,6 @@ public final class SpatialEngine: @unchecked Sendable {
         outputDeviceID = outID
         cachedOutputName = deviceName(outID)
         pollTick = 0; cached3116 = false
-        guard let captureRate = deviceNominalSampleRate(captureID) else {
-            throw SpatialEngineError.setupFailed("capture nominal sample rate unreadable")
-        }
-        activeSampleRate = captureRate
-        let isLoopbackCapture = isVirtualLoopbackDevice(captureID)
-        selog("Capture device : [\(captureID)] \(deviceName(captureID)) @ \(Int(captureRate)) Hz")
-        selog("Playback device: [\(outID)] \(deviceName(outID))")
 
         // Surround modes capture 12ch from the 7.1.4 loopback; all other modes stereo.
         // BlackHole 16ch reports 16ch native: the ring stays 12ch and planes 13–16
@@ -339,12 +339,39 @@ public final class SpatialEngine: @unchecked Sendable {
         self.ctx = ctx
         let ctxPtr = UnsafeMutableRawPointer(Unmanaged.passUnretained(ctx).toOpaque())
 
-        // --- Capture unit (loopback → ring) ---
-        guard let captureUnit = makeHALOutputUnit() else { throw SpatialEngineError.setupFailed("capture unit") }
+        // --- Capture unit (loopback / tap aggregate → ring) ---
+        guard let captureUnit = makeHALOutputUnit() else {
+            teardown(); throw SpatialEngineError.setupFailed("capture unit")
+        }
         ctx.captureUnit = captureUnit
         setEnableIO(captureUnit, enable: 0, scope: kAudioUnitScope_Output, element: 0, label: "capture")
         setEnableIO(captureUnit, enable: 1, scope: kAudioUnitScope_Input, element: 1, label: "capture")
         setCurrentDevice(captureUnit, deviceID: captureID, label: "capture")
+
+        // Read the hardware input stream's actual sample rate (Apple TN2091). On an aggregate
+        // or asymmetric device whose output stream runs at 44.1 kHz while its input stream
+        // (e.g. process tap) runs at 48 kHz, kAudioDevicePropertyNominalSampleRate reports
+        // 44.1 kHz — setting Output/1 to 44.1 kHz against a 48 kHz Input/1 makes AUHAL
+        // attempt an unsupported input-bus SRC and fail every AudioUnitRender call.
+        var hwInFmt = AudioStreamBasicDescription()
+        var hwInSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        let unitInputRate: Double? = (
+            AudioUnitGetProperty(captureUnit, kAudioUnitProperty_StreamFormat,
+                                 kAudioUnitScope_Input, 1, &hwInFmt, &hwInSize) == noErr
+            && hwInFmt.mSampleRate > 0
+        ) ? hwInFmt.mSampleRate : nil
+
+        guard let captureRate = unitInputRate
+            ?? deviceInputStreamSampleRate(captureID)
+            ?? deviceNominalSampleRate(captureID) else {
+            teardown(); throw SpatialEngineError.setupFailed("capture nominal sample rate unreadable")
+        }
+        activeSampleRate = captureRate
+        activeOutputSampleRate = deviceNominalSampleRate(outID) ?? 48_000
+        let isLoopbackCapture = isVirtualLoopbackDevice(captureID)
+        selog("Capture device : [\(captureID)] \(deviceName(captureID)) @ \(Int(captureRate)) Hz")
+        selog("Playback device: [\(outID)] \(deviceName(outID)) @ \(Int(activeOutputSampleRate)) Hz")
+
         // Prefer the engine width (12ch for surround, 2ch for stereo): the HAL converts.
         // If the device rejects it (fixed-width loopback), fall back to native width and
         // truncate in the RT callback (first N planes = canonical mapping).
@@ -359,8 +386,14 @@ public final class SpatialEngine: @unchecked Sendable {
             }
             ablChannels = deviceNativeChannels
         }
-        var maxFrames: UInt32 = 4096; var mfSize = UInt32(MemoryLayout<UInt32>.size)
+        // Raise MaximumFramesPerSlice from the 1156 AU default before Initialize so large
+        // Bluetooth / aggregate slices (e.g. 2048–4096 frames) are never dropped.
+        var desiredCapMax = max(UInt32(4096), deviceBufferFrameSize(captureID) * 2)
+        AudioUnitSetProperty(captureUnit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0,
+                             &desiredCapMax, UInt32(MemoryLayout<UInt32>.size))
+        var maxFrames: UInt32 = desiredCapMax; var mfSize = UInt32(MemoryLayout<UInt32>.size)
         AudioUnitGetProperty(captureUnit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, &mfSize)
+        maxFrames = max(maxFrames, desiredCapMax)
         ctx.captureABL = makeCaptureABL(maxFrames: maxFrames, channels: ablChannels)
         ctx.captureDeviceChannels = ablChannels
         ctx.captureBufSize = maxFrames
@@ -384,8 +417,12 @@ public final class SpatialEngine: @unchecked Sendable {
         guard setStreamFormat(playbackUnit, fmt: &playFmt, scope: kAudioUnitScope_Input, element: 0, label: "playback") else {
             teardown(); throw SpatialEngineError.setupFailed("playback stream format")
         }
-        var playMax: UInt32 = 4096; var pmSize = UInt32(MemoryLayout<UInt32>.size)
+        var desiredPlayMax = max(UInt32(4096), deviceBufferFrameSize(outID) * 2)
+        AudioUnitSetProperty(playbackUnit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0,
+                             &desiredPlayMax, UInt32(MemoryLayout<UInt32>.size))
+        var playMax: UInt32 = desiredPlayMax; var pmSize = UInt32(MemoryLayout<UInt32>.size)
         AudioUnitGetProperty(playbackUnit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &playMax, &pmSize)
+        playMax = max(playMax, desiredPlayMax)
         // One render budget shared by the EQ and the spatial mixer: whatever the biggest
         // slice either of them can be asked for is.
         let renderMax = max(playMax, ctx.captureBufSize, 4096)
@@ -497,12 +534,15 @@ public final class SpatialEngine: @unchecked Sendable {
         ctx.ring.targetFill = targetFill
         ctx.ring.maxFill    = max(UInt64(8 * bufFrames), 4096)
         ctx.ring.prefill(frames: targetFill)
-        if isLoopbackCapture {
-            // Loopback: virtual-driver host clock vs sink clock drift → hold the fill
-            // inside ~2…4 device buffers. Clock-locked tap aggregates run on the sink's
-            // own hardware clock, so sample-drop drift nudging stays OFF there.
-            ctx.ring.driftLow  = UInt64(2 * bufFrames)
-            ctx.ring.driftHigh = UInt64(4 * bufFrames)
+        let defOut = defaultOutputDeviceID()
+        let separateClockSink = !isLoopbackCapture && defOut != AudioDeviceID(kAudioObjectUnknown) && outID != defOut
+        if isLoopbackCapture || separateClockSink {
+            // Virtual-driver host clock vs sink clock (loopback) or explicit non-default
+            // sink vs default-output tap clock: hold fill gently around targetFill.
+            // When outID IS the default output in tap mode (e.g. AirPods), both sides run
+            // on the same hardware clock, so sample-drop drift nudging stays OFF.
+            ctx.ring.driftLow  = targetFill / 2
+            ctx.ring.driftHigh = targetFill + (targetFill / 2)
             ctx.ring.driftEnabled = true
         }
 
@@ -605,20 +645,25 @@ public final class SpatialEngine: @unchecked Sendable {
         rateListeners.removeAll()
     }
 
-    /// The capture device renegotiated its nominal rate (e.g. AirPods on mic use):
-    /// rebuild the graph at the new rate, then notify observers.
+    /// Either the capture source or the output sink renegotiated its sample rate
+    /// (e.g. AirPods dropping to 24 kHz on mic use): rebuild at the new rate.
     private func handleFormatChange() {
         guard isRunning else { return }
         // A single AirPods rate flip fires the listener several times (and on two devices);
         // rebuilding per callback would tear the graph down mid-build. Coalesce, then check
-        // whether the rate actually moved — most callbacks are no-ops.
+        // whether either side's rate actually moved — most callbacks are no-ops.
         formatChangeGeneration &+= 1
         let gen = formatChangeGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self, self.isRunning, gen == self.formatChangeGeneration else { return }
-            guard let now = deviceNominalSampleRate(self.startedCaptureID),
-                  abs(now - self.activeSampleRate) > 1 else { return }
-            selog("capture rate \(Int(self.activeSampleRate)) → \(Int(now)) Hz, rebuilding")
+            let nowCap = deviceInputStreamSampleRate(self.startedCaptureID)
+                ?? deviceNominalSampleRate(self.startedCaptureID)
+            let nowOut = deviceNominalSampleRate(self.outputDeviceID)
+            let capMoved = nowCap.map { abs($0 - self.activeSampleRate) > 1 } ?? false
+            let outMoved = nowOut.map { abs($0 - self.activeOutputSampleRate) > 1 } ?? false
+            guard capMoved || outMoved else { return }
+            selog("sample rate changed (cap \(Int(self.activeSampleRate))→\(Int(nowCap ?? self.activeSampleRate)) Hz, "
+                + "out \(Int(self.activeOutputSampleRate))→\(Int(nowOut ?? self.activeOutputSampleRate)) Hz), rebuilding")
             self.attemptFormatRebuild(retriesLeft: 2)
         }
     }

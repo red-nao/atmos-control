@@ -2,6 +2,7 @@
 // routing (no entitlement required).
 
 import CoreAudio
+import Darwin
 
 let kAtmosControlUID = "atmos-control:loopback:0"
 
@@ -156,6 +157,75 @@ func deviceNominalSampleRate(_ id: AudioDeviceID) -> Double? {
     var sz = UInt32(MemoryLayout<Float64>.size)
     guard AudioObjectGetPropertyData(id, &addr, 0, nil, &sz, &rate) == noErr, rate > 0 else { return nil }
     return rate
+}
+
+/// Sample rate of the device's first hardware INPUT stream, when it differs from the
+/// device-global `NominalSampleRate` (e.g. an aggregate whose output sub-device runs at
+/// 44.1 kHz while its sub-tap input stream runs at 48 kHz).
+func deviceInputStreamSampleRate(_ id: AudioDeviceID) -> Double? {
+    var streamsAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyStreams,
+        mScope: kAudioObjectPropertyScopeInput,
+        mElement: kAudioObjectPropertyElementMain)
+    var dataSize: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(id, &streamsAddr, 0, nil, &dataSize) == noErr,
+          dataSize >= UInt32(MemoryLayout<AudioStreamID>.size) else { return nil }
+    let count = Int(dataSize) / MemoryLayout<AudioStreamID>.size
+    var streams = [AudioStreamID](repeating: 0, count: count)
+    guard AudioObjectGetPropertyData(id, &streamsAddr, 0, nil, &dataSize, &streams) == noErr,
+          let first = streams.first, first != AudioObjectID(kAudioObjectUnknown) else { return nil }
+
+    var fmtAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioStreamPropertyVirtualFormat,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    var asbd = AudioStreamBasicDescription()
+    var fmtSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+    guard AudioObjectGetPropertyData(first, &fmtAddr, 0, nil, &fmtSize, &asbd) == noErr,
+          asbd.mSampleRate > 0 else { return nil }
+    return asbd.mSampleRate
+}
+
+/// True when at least one HAL client process other than our own is actively running audio
+/// output IO (`kAudioProcessPropertyIsRunningOutput`). Used by the watchdog and silent-capture
+/// probe because a `TapAutoStart` process-tap aggregate intentionally pauses capture IO
+/// whenever no tapped app is playing audio.
+func anyOtherProcessRunningAudioOutput() -> Bool {
+    var listAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyProcessObjectList,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    var dataSize: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &dataSize) == noErr,
+          dataSize > 0 else { return false }
+    let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+    var procObjs = [AudioObjectID](repeating: 0, count: count)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &dataSize, &procObjs) == noErr
+        else { return false }
+
+    let selfPID = getpid()
+    var pidAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioProcessPropertyPID,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    var runAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioProcessPropertyIsRunningOutput,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+
+    for obj in procObjs where obj != AudioObjectID(kAudioObjectUnknown) {
+        var pid: pid_t = 0
+        var pidSize = UInt32(MemoryLayout<pid_t>.size)
+        if AudioObjectGetPropertyData(obj, &pidAddr, 0, nil, &pidSize, &pid) == noErr, pid == selfPID {
+            continue
+        }
+        var running: UInt32 = 0
+        var runSize = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectGetPropertyData(obj, &runAddr, 0, nil, &runSize, &running) == noErr, running != 0 {
+            return true
+        }
+    }
+    return false
 }
 
 func deviceBufferFrameSize(_ id: AudioDeviceID) -> UInt32 {
