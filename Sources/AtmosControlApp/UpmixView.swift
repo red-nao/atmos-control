@@ -1,13 +1,18 @@
 // AtmosControlApp/UpmixView.swift — the Upmix section of Full Control.
 //
-// Everything here except ON/OFF, Target layout and FFT size is live; those three change
-// the shape of the graph, so they rebuild it (a ~200 ms gap, §4.7).
+// Focused on three musical axes — Ambience (overall spatial expansion), Center focus
+// (gentle vocal anchoring without collapsing stereo width), and Height — with minimal
+// speaker/reflection trims tucked under Advanced.
+//
+// Everything except ON/OFF, Target layout, and FFT size updates live without rebuilding
+// the audio graph.
 
 import SwiftUI
 import SpatialEngine
 
 struct UpmixSection: View {
     @Environment(EngineController.self) private var controller
+    @State private var advancedExpanded = false
 
     private var up: UpmixConfig { controller.config.upmix }
 
@@ -32,54 +37,27 @@ struct UpmixSection: View {
                 }
                 .pickerStyle(.segmented)
 
-                // The master control, Auro-Matic style: 0 = the stereo signal passes
-                // through untouched, 1 = the full effect.
-                liveSlider("Strength", Param.upStrength, value: up.strength) {
-                    controller.setUpmix(strength: $0)
+                liveSlider("Ambience", Param.upAmbience, value: up.ambience) {
+                    controller.setUpmix(ambience: $0)
                 }
 
-                liveSlider("Center strength", Param.upCenter, value: up.centerStrength) {
-                    controller.setUpmix(center: $0)
+                liveSlider("Center focus", Param.upCenter, value: up.centerFocus) {
+                    controller.setUpmix(centerFocus: $0)
                 }
-                liveSlider("Surround level", Param.upSurround, value: up.surroundLevel) {
-                    controller.setUpmix(surroundLevel: $0)
-                }
+
                 if up.layout == .surround714 {
-                    liveSlider("Height level", Param.upHeight, value: up.heightLevel) {
-                        controller.setUpmix(heightLevel: $0)
+                    liveSlider("Height", Param.upHeight, value: up.heightTrim) {
+                        controller.setUpmix(heightTrim: $0)
                     }
                 }
-                liveSlider("Ambience spread", Param.upAmbienceSpread, value: up.spread) {
-                    controller.setUpmix(spread: $0)
-                }
-                liveSlider("Decorrelation", Param.upDecorr, value: up.decorrelation) {
-                    controller.setUpmix(decorrelation: $0)
-                }
-                liveSlider("Ambient bias", Param.upAmbient, value: up.ambientBias) {
-                    controller.setUpmix(ambientBias: $0)
-                }
-                liveSlider("Surround spread", Param.upSpread, value: up.surroundSpread) {
-                    controller.setUpmix(surroundSpread: $0)
-                }
 
-                Picker("LFE", selection: Binding(get: { up.lfeMode },
-                                                 set: { controller.setUpmix(lfe: $0) })) {
-                    ForEach(LFEMode.allCases) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.segmented)
-
-                DisclosureGroup("Advanced") {
-                    liveSlider("Transient preservation", Param.upTransient, value: up.transients) {
-                        controller.setUpmix(transients: $0)
+                DisclosureGroup(isExpanded: $advancedExpanded) {
+                    liveSlider("Surround trim", Param.upSurround, value: up.surroundTrim) {
+                        controller.setUpmix(surroundTrim: $0)
                     }
-                    liveSlider("Reflections", Param.upReflections, value: up.reflectionsLevel) {
-                        controller.setUpmix(reflectionsLevel: $0)
+                    liveSlider("Reflections", Param.upReflections, value: up.reflections) {
+                        controller.setUpmix(reflections: $0)
                     }
-                    Toggle("Bass management on the sends", isOn: Binding(get: { up.bassManagement },
-                                                                        set: { controller.setUpmix(bassManagement: $0) }))
-                    Toggle("Auto level", isOn: Binding(get: { up.autoLevel },
-                                                       set: { controller.setUpmix(autoLevel: $0) }))
-
                     Picker("FFT size", selection: Binding(get: { up.fftSize },
                                                           set: { controller.setUpmixFFTSize($0) })) {
                         Text("1024").tag(1024)
@@ -92,10 +70,15 @@ struct UpmixSection: View {
                             .foregroundStyle(.secondary)
                     }
                     Button("Reset upmix") { controller.resetUpmix() }
+                } label: {
+                    Text("Advanced")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture { withAnimation { advancedExpanded.toggle() } }
                 }
 
                 if controller.config.headTracking {
-                    Label("Head tracking follows about \(Int(controller.upmixLatencyMS)) ms later while upmixing.",
+                    Label("Head tracking follows about \(Int(controller.upmixLatencyMS.rounded())) ms later while upmixing.",
                           systemImage: "exclamationmark.triangle")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -105,11 +88,10 @@ struct UpmixSection: View {
         } header: {
             Text("Upmix")
         } footer: {
-            SectionFootnote("Splits the stereo signal into direct sound and ambience with a short-time Fourier transform, then places them on \(up.layout == .surround714 ? "twelve" : "six") virtual speakers before binaural rendering. The direct path is left untouched, the sends are bass-managed and the height layer is synthesised from delayed reflections. Turning it on or off rebuilds the audio graph, so expect a brief gap.")
+            SectionFootnote("Separates diffuse room cues from primary instruments in Mid/Side space and distributes them across \(up.layout == .surround714 ? "twelve" : "six") virtual speakers while keeping sub-bass and direct transients phase-pure in the front pair. Turning it on or off rebuilds the audio graph (~200 ms gap).")
         }
     }
 
-    /// Same idiom as SettingsView's live sliders: monospaced readout, double-click resets.
     @ViewBuilder
     private func liveSlider(_ label: String, _ spec: ParamSpec, value: Float,
                             live: @escaping (Float) -> Void) -> some View {

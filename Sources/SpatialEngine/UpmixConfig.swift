@@ -1,16 +1,16 @@
-// SpatialEngine/UpmixConfig.swift — parameters for the STFT 2→N upmixer.
+// SpatialEngine/UpmixConfig.swift — parameters for the STFT 2→N music-oriented upmixer.
 //
-// One kernel (STFTUpmixer.swift): a diffuseness estimator that cannot mistake a
-// hard-panned source for ambience, power-exact masks, an energy-correct centre law, a
-// transient-preserving asymmetric mask whose onset gate is scaled by `transients`, the
-// direct/ambience decision aggregated per 1/3-octave critical band, bass management on
-// the sends, an Auro-Matic-style reflection/height layer, a strength control and a slow
-// loudness trim. Every change is documented in docs/UPMIX-QUALITY.md, and
-// tools/upmix-lab/ reproduces the measurements offline.
+// The parameter surface is intentionally compact and orthogonal:
+//   • Primary controls: Target layout (7.1.4 default / 5.1), Ambience (0…150 %),
+//     Center focus (0…100 %, default 25 % for music), and Height (-12…+6 dB, 7.1.4).
+//   • Advanced trims: Surround trim (-12…+6 dB), Reflections (-18…+6 dB), FFT size.
 //
-// (The first-generation "Classic" kernel this project shipped before the quality pass has
-// been removed. Old saved configs may still carry a `quality` key: the lenient decoder
-// below simply ignores unknown keys, so they load unchanged.)
+// Technical invariants (sub-bass preservation, energy-exact frequency crossover, Mid/Side
+// Wiener vocal isolation, Gerzon frequency-dependent center panpot law, per-band soft
+// transient protection, and quadrature decorrelation) are always active internally.
+//
+// Lenient Codable decoding ignores removed legacy keys from earlier builds while keeping
+// `enabled`, `layout`, and `fftSize` intact.
 
 import Foundation
 
@@ -22,76 +22,71 @@ public enum UpmixLayout: String, Codable, CaseIterable, Sendable, Identifiable {
     public var channels: Int { self == .surround51 ? 6 : kAtmos714Channels }
 }
 
-public enum LFEMode: String, Codable, CaseIterable, Sendable, Identifiable {
-    case off, lowpass150
-    public var id: String { rawValue }
-    public var label: String { self == .off ? "Off" : "150 Hz low-pass" }
-}
-
 public struct UpmixConfig: Codable, Equatable, Sendable {
     public var enabled: Bool = false
-    public var layout: UpmixLayout = .surround51
-    /// 2048 (42.7 ms @48 kHz) or 1024. Changing it rebuilds the graph.
+    /// Default 7.1.4 engages side, rear, and height buses just like native Atmos playback.
+    public var layout: UpmixLayout = .surround714
+    /// Nominal window at 48 kHz: 2048 (default — 42.7 ms, finer harmonic/chord separation
+    /// for music) or 1024 (21.3 ms, lower latency for head tracking / video).
     public var fftSize: Int = 2048
-    public var centerStrength: Float = 1.0      // 0…1.5
-    public var surroundLevel: Float = 0         // dB, -24…+6
-    public var heightLevel: Float = -6          // dB, -24…+6 (7.1.4 only)
-    public var decorrelation: Float = 0.7       // 0…1
-    public var ambientBias: Float = 0           // dB, -12…+12 (gain on the sends)
-    public var lfeMode: LFEMode = .off
-    public var surroundSpread: Float = 1.0      // 0.5…1.3 (scales the surround angles)
 
-    // MARK: Kernel controls (all live)
+    // MARK: Primary musical controls (live)
 
-    /// Master effect amount, Auro-Matic style: 0 = the input passes through untouched,
-    /// 1 = full upmix. Scales the diffuseness mask, the centre pull and the reflections.
-    public var strength: Float = 1.0            // 0…1
-    /// Share of the extracted ambience that leaves the front pair for the surrounds and
-    /// heights. 0 keeps everything in front (subtle), 1 sends all of it (immersive).
-    public var spread: Float = 0.6              // 0…1
-    /// Transient preservation: 1 = the mask opens fast and the onset gate ducks the
-    /// sends by the full −16.5 dB; 0 = symmetric smoothing and no gate.
-    public var transients: Float = 1.0          // 0…1
-    /// Early-reflection (height/rear) layer trim, on top of the -6 dB base level.
-    public var reflectionsLevel: Float = 0      // dB, -24…+6
-    /// High-pass the surround/height sends at 150 Hz so the low end stays in the front.
-    public var bassManagement: Bool = true
-    /// Slow (≈0.5 s) bed-domain trim so switching the upmixer on/off does not change
-    /// loudness. It is a loudness trim, not a calibrated loudness model.
-    public var autoLevel: Bool = true
+    /// Overall spatial expansion of extracted ambience & reflections, in percent (0…150).
+    /// 100 % is calibrated to match stereo loudness and natural Atmos-like room depth;
+    /// 0 % leaves all ambience in the front stereo image.
+    public var ambience: Float = 100            // 0…150 %
+
+    /// How strongly coherent center material (>150 Hz) is anchored to the C speaker (0…100 %).
+    /// Default 25 % preserves the natural L/R phantom width and high-frequency clarity of
+    /// music mixes while gently stabilizing vocals; raise for dialogue/film.
+    public var centerFocus: Float = 25          // 0…100 %
+
+    /// Balance trim for the top front / top rear height channels (-12…+6 dB, 7.1.4 only).
+    public var heightTrim: Float = 0            // dB, -12…+6
+
+    // MARK: Minimal advanced trims (live)
+
+    /// Balance trim for the horizontal surround & rear channels (-12…+6 dB).
+    public var surroundTrim: Float = 0          // dB, -12…+6
+
+    /// Early-reflection layer trim (-18…+6 dB; -18 dB mutes synthesized reflections).
+    public var reflections: Float = 0           // dB, -18…+6
 
     public init() {}
 
+    /// Effective FFT window length scaled for high-sample-rate devices (e.g. 96/192 kHz)
+    /// so the physical window duration (~21 ms or ~43 ms) stays constant across rates.
+    public func effectiveFFTSize(sampleRate: Double) -> Int {
+        let base = (fftSize == 2048) ? 2048 : 1024
+        guard sampleRate > 64_000 else { return base }
+        let ratio = sampleRate / 48_000.0
+        let pow2 = 1 << max(0, Int(round(log2(ratio))))
+        return min(base * pow2, 8192)
+    }
+
     /// Algorithmic latency added by the STFT (one full analysis window).
     public func latencyMS(sampleRate: Double) -> Double {
-        sampleRate > 0 ? Double(fftSize) / sampleRate * 1000 : 0
+        let sr = sampleRate > 0 ? sampleRate : 48_000
+        return Double(effectiveFFTSize(sampleRate: sr)) / sr * 1000
     }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, layout, fftSize, centerStrength, surroundLevel, heightLevel
-        case decorrelation, ambientBias, lfeMode, surroundSpread
-        case strength, spread, transients, reflectionsLevel, bassManagement, autoLevel
+        case enabled, layout, fftSize
+        case ambience, centerFocus, heightTrim, surroundTrim, reflections
     }
 
     public init(from decoder: Decoder) throws {
         self.init()
         guard let c = try? decoder.container(keyedBy: CodingKeys.self) else { return }
-        enabled          = lenient(c, .enabled, enabled)
-        layout           = lenient(c, .layout, layout)
-        fftSize          = lenient(c, .fftSize, fftSize)
-        centerStrength   = clampFinite(lenient(c, .centerStrength, centerStrength), 0, 1.5, 1)
-        surroundLevel    = clampFinite(lenient(c, .surroundLevel, surroundLevel), -24, 6, 0)
-        heightLevel      = clampFinite(lenient(c, .heightLevel, heightLevel), -24, 6, -6)
-        decorrelation    = clampFinite(lenient(c, .decorrelation, decorrelation), 0, 1, 0.7)
-        ambientBias      = clampFinite(lenient(c, .ambientBias, ambientBias), -12, 12, 0)
-        lfeMode          = lenient(c, .lfeMode, lfeMode)
-        surroundSpread   = clampFinite(lenient(c, .surroundSpread, surroundSpread), 0.5, 1.3, 1)
-        strength         = clampFinite(lenient(c, .strength, strength), 0, 1, 1)
-        spread           = clampFinite(lenient(c, .spread, spread), 0, 1, 0.6)
-        transients       = clampFinite(lenient(c, .transients, transients), 0, 1, 1)
-        reflectionsLevel = clampFinite(lenient(c, .reflectionsLevel, reflectionsLevel), -24, 6, 0)
-        bassManagement   = lenient(c, .bassManagement, bassManagement)
-        autoLevel        = lenient(c, .autoLevel, autoLevel)
+        enabled      = lenient(c, .enabled, enabled)
+        layout       = lenient(c, .layout, layout)
+        fftSize      = lenient(c, .fftSize, fftSize)
+        ambience     = clampFinite(lenient(c, .ambience, ambience), 0, 150, 100)
+        centerFocus  = clampFinite(lenient(c, .centerFocus, centerFocus), 0, 100, 25)
+        heightTrim   = clampFinite(lenient(c, .heightTrim, heightTrim), -12, 6, 0)
+        surroundTrim = clampFinite(lenient(c, .surroundTrim, surroundTrim), -12, 6, 0)
+        reflections  = clampFinite(lenient(c, .reflections, reflections), -18, 6, 0)
         if fftSize != 1024 && fftSize != 2048 { fftSize = 2048 }
     }
 }

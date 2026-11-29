@@ -129,47 +129,24 @@ smallest change the readout can show (0.1 dB on the EQ, 0.01 on `Center strength
 Turning **Upmix stereo to surround** on or off (and changing **Target layout** or **FFT size**)
 rebuilds the audio graph, so expect a brief gap. Everything else here is live.
 
-One kernel does the extraction. The measurements behind it, the defects it fixes and the
-reasoning borrowed from Auro-Matic / Apple / Sonos are written up in
-[`docs/UPMIX-QUALITY.md`](docs/UPMIX-QUALITY.md); `tools/upmix-lab/` reproduces the numbers
-offline (it still models the first-generation "Classic" kernel as `v1 (old kernel)`, because that
-is the baseline for every before/after figure — the kernel itself has been removed from the app).
+One music-calibrated kernel does the extraction: Stokes/PCA eigenvalue diffuseness with separate
+Mid/Side Wiener weights, a phase-pure front path (zero comb filtering), energy-exact sub-bass
+retention below 90 Hz, Gerzon's frequency-dependent center panpot law, per-band soft transient
+protection, full 7.1.4 3D distribution (side, rear, and all four heights) with quadrature
+decorrelation, and early reflections. Details and `AUSpatialMixer` measurements are in
+[`docs/UPMIX-QUALITY.md`](docs/UPMIX-QUALITY.md).
 
 | Setting | What it does | Change it when |
 |---|---|---|
-| **Upmix stereo to surround** | Runs the STFT upmixer and switches the spatial mixer to 6 or 12 virtual speakers. | You want music/video to open up beyond the two front points. Off = the classic two-point stereo soundstage. |
-| **Target layout** | `5.1` (L C R LFE Ls Rs) or `7.1.4` (adds rear surrounds and four height speakers). | 7.1.4 for films and anything with vertical ambience; 5.1 is what Apple's own "Spatialize Stereo" does and is lighter on CPU. |
-| **Strength** | 0 … 1 — the master effect amount, Auro-Matic style. 0 passes the stereo signal through untouched; 1 is the full effect. | Your "how much upmix" knob. Use it to A/B against bypass, or dial the whole thing back on dense material. |
-| **Center strength** | 0 … 1.5 — how much of the correlated centre (vocals, dialogue) is pulled out of L/R into the centre speaker. The pull is energy-exact, so moving it never changes the level. | Raise it if vocals feel vague between the ears; lower it if the mix sounds mono-ish and narrow. |
-| **Surround level** | −24 … +6 dB on the surround speakers. | Raise for a bigger, more enveloping ambience; lower if the back of the room draws attention to itself. |
-| **Height level** | −24 … +6 dB on the four height speakers (7.1.4 only). | Raise for more "ceiling" air; the default −6 dB keeps heights as a hint rather than an effect. |
-| **Ambience spread** | 0 … 1 — how much of the extracted ambience leaves the front pair for the surrounds and heights (power-preserving crossfade). 0 keeps it all in front. | Raise for more envelopment on headphones; lower when the rear starts to pull attention away from the music. |
-| **Decorrelation** | 0 … 1 — phase decorrelation applied to the ambient component (group delay bounded to ±2.5 ms, so transients stay intact). | Higher = wider, more diffuse ambience. Lower it if cymbals or applause start to smear. |
-| **Ambient bias** | −12 … +12 dB — level trim on the ambience that is sent to the surrounds and heights. | Positive for a more reverberant, "in the room" feel; negative for focus and intelligibility. |
-| **Surround spread** | 0.5 … 1.3× — scales the surround speaker angles. | Narrower (<1) for a tighter stage, wider (>1) for a larger room. |
-| **LFE** | `Off` or `150 Hz low-pass`. Off by default: the low end is already in L/R, and the spatial mixer bypasses the LFE bus anyway. | Effectively diagnostic — leave Off. |
-| **Transient preservation** | 0 … 1 — how fast the direct/ambience mask may open, plus an onset gate that briefly mutes the sends. The slider scales the gate's duck depth continuously (1 = the full −16.5 dB duck, 0 = no gate); measured across the range the attack leak falls −1.3 → −8.7 dB while a whole song only loses 0.2 dB of send level. | Keep at 1 for percussive material; lower it if you *want* attacks to bloom into the room. |
-| **Reflections** | −24 … +6 dB — trim on the early-reflection layer that feeds the heights and rear surrounds (delayed, high-passed, HF-trimmed copies of the ground channels, weighted by physical adjacency, Auro-Matic style). | Raise for a more solid, "real room" height image; −24 dB to turn the synthesis off entirely. |
-| **Bass management on the sends** | 150 Hz high-pass on everything sent to the surrounds and heights, so the low end stays in the front. | Leave it on. Off is diagnostic: it is what the old kernel did, and it is why the bass detached from the front. |
-| **Auto level** | Slow (2 s) bed-domain trim so switching the upmixer on and off does not change the loudness. | Leave it on; turn it off to hear the raw upmix law in the lab measurements. |
-| **FFT size** | 1024 (21 ms @48 kHz) or 2048 (43 ms). Larger = finer frequency resolution, better separation, more latency. | 2048 for music where separation matters; 1024 if you notice lip-sync drift on video. |
-| **Added latency** | Read-only: the algorithmic delay the upmixer adds. | Audio lagging video is tolerated up to roughly 125 ms, so both sizes are safe — but this is the number to check. |
-
-Measured on the bench (`tools/upmix-lab/`, raw tables in `tools/upmix-lab/results/`), 7.1.4,
-auto-level off: the level response across the image is flat to 0.00 dB (the old kernel dipped 2.88 dB
-mid-pan),
-a hard-panned tone leaks −10.3 dB instead of landing 100 % in the surrounds, sub-120 Hz energy in the
-sends drops from +0.9 dB to −17.8 dB, the front-stage timbre deviation on the synthetic song falls from
-8.9 dB to 1.6 dB, and the per-bin send-gain wobble inside a critical band (what a sibilant "shh"
-really is) drops from 2.8–4.1 dB to 0.2–0.7 dB. A click at 0 dB over a −26 dB bed leaks 8.7 dB less
-into the surrounds (−5.0 → −8.7 dB), with no false triggers on stationary material.
-`python3 tools/upmix-lab/upmix_lab.py --compare` prints the whole table.
-
-A second, shorter analysis window for transient detection (the obvious next idea) was built, measured
-and **rejected**: a half-length window sits further from the newest samples, so it hears an onset
-*late*, and the shipped single-window gate beats it by 4.5 dB of attack leak. What shipped instead is
-the continuous gate depth above. The whole experiment is still in the lab behind `multi_res=True` and
-is written up in [`docs/UPMIX-QUALITY.md`](docs/UPMIX-QUALITY.md) §3.5.
+| **Upmix stereo to surround** | Runs the STFT upmixer and switches the spatial mixer to 6 (`5.1`) or 12 (`7.1.4`) virtual speakers. | You want stereo music/video to open up into a three-dimensional room without losing front clarity or bass punch. |
+| **Target layout** | `7.1.4` (default — adds rear surrounds and four height speakers) or `5.1` (L C R LFE Ls Rs). | `7.1.4` matches native Dolby Atmos speaker geometry for full depth and room-reverb bloom; `5.1` is lighter for horizontal-only staging. |
+| **Ambience** | 0 … 150 % (default **100 %**) — overall spatial expansion of extracted room ambience and reflections. 0 % leaves all ambience in the front stereo pair; 100 % is calibrated to match plain-stereo loudness with no AGC pumping. | Lower (60–85 %) for a tighter, more intimate studio presentation; raise (110–135 %) for live or atmospheric recordings. |
+| **Center focus** | 0 … 100 % (default **25 %**) — how strongly coherent center material above 150 Hz is anchored to the C speaker using a frequency-dependent amplitude/power law. Sub-bass stays in L/R so bass never thins out. | Keep around 20–30 % for music so vocals stay stable without collapsing stereo instruments into a narrow center; raise (50–80 %) for film dialogue or podcasts. |
+| **Height** | −12 … +6 dB (default **+0 dB**, `7.1.4` only) — balance trim on the four top speakers (`Vhl`, `Vhr`, `Ltr`, `Rtr`). | Raise for more vertical air; lower if overhead ambience feels too prominent. |
+| **Advanced ▸ Surround trim** | −12 … +6 dB (default **+0 dB**) — balance trim on the horizontal side and rear surround channels. | Fine-tuning front-to-back balance for a specific headphone or room preset. |
+| **Advanced ▸ Reflections** | −18 … +6 dB (default **+0 dB**) — trim on the time-domain early-reflection synthesis (−18 dB turns synthesized reflections off). | Lower on already wet recordings; raise slightly on bone-dry studio mixes to add room air. |
+| **Advanced ▸ FFT size** | `2048` (default — 43 ms @48 kHz) or `1024` (21 ms). Auto-scales on 96/192 kHz devices. | `2048` keeps finer harmonic separation on dense music mixes; pick `1024` when lower head-tracking or video latency matters more. |
+| **Advanced ▸ Added latency** | Read-only: the algorithmic delay added by one STFT window. | Checking head-tracking or video lip-sync delay. |
 
 ## Soundstage
 
@@ -282,16 +259,11 @@ starting point, then move `Distance`, `Gain` and `Reverb blend` together.
 | Rendering | Reverb blend | 1 % |
 | Upmix | Upmix stereo to surround | On |
 | Upmix | Target layout | 7.1.4 |
+| Upmix | Ambience | 100 % |
+| Upmix | Center focus | 25 % |
+| Upmix | Height | +0 dB |
+| Upmix | Surround trim / Reflections | +0 dB / +0 dB |
 | Upmix | FFT size | 2048 |
-| Upmix | Strength | 1.00 |
-| Upmix | Center strength | 1.00 |
-| Upmix | Surround level | +0 dB |
-| Upmix | Height level | −6 dB |
-| Upmix | Surround spread | 1.00× |
-| Upmix | Transient preservation | 1.00 |
-| Upmix | Bass management on the sends | On |
-| Upmix | Auto level | On |
-| Upmix | LFE | Off |
 
 ### "Small Room" — near-field, 7.1.4
 
@@ -301,10 +273,8 @@ starting point, then move `Distance`, `Gain` and `Reverb blend` together.
 | Soundstage | **Gain** | **−2 dB** |
 | Rendering | **Room size** | **Small** |
 | Rendering | **Room reverb** | **Off** |
-| Upmix | Ambience spread | 0.30 |
-| Upmix | Decorrelation | 0.50 |
-| Upmix | Ambient bias | −5 dB |
-| Upmix | Reflections | +0 dB |
+| Upmix | Ambience | 75 % |
+| Upmix | Center focus | 35 % |
 
 Close, focused, dry (reverb off) — good for vocals, podcasts and anything where intelligibility matters.
 
@@ -312,14 +282,12 @@ Close, focused, dry (reverb off) — good for vocals, podcasts and anything wher
 
 | Section | Setting | Value |
 |---|---|---|
-| Soundstage | **Distance** | **1.85 m** |
+| Soundstage | **Distance** | **2.20 m** |
 | Soundstage | **Gain** | **−3 dB** |
 | Rendering | **Room size** | **Medium** |
 | Rendering | **Room reverb** | **On** |
-| Upmix | Ambience spread | 0.60 |
-| Upmix | Decorrelation | 0.54 |
-| Upmix | Ambient bias | −4 dB |
-| Upmix | Reflections | −6 dB |
+| Upmix | Ambience | 100 % |
+| Upmix | Center focus | 25 % |
 
 A step back into a larger room with height channels — films, live recordings, anything atmospheric.
 

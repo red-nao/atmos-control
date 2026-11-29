@@ -465,14 +465,15 @@ public final class SpatialEngine: @unchecked Sendable {
 
             // --- STFT upmixer (stereo in → 6/12 virtual speakers) ---
             if mode.isUpmix {
-                guard let up = STFTUpmixer(channels: mode.upmixChannels, fftSize: config.upmix.fftSize,
+                let effectiveN = config.upmix.effectiveFFTSize(sampleRate: captureRate)
+                guard let up = STFTUpmixer(channels: mode.upmixChannels, fftSize: effectiveN,
                                            sampleRate: captureRate, maxFrames: Int(spatialMax),
                                            config: config.upmix) else {
                     teardown(); throw SpatialEngineError.setupFailed("STFT upmixer")
                 }
                 upmixer = up
                 ctx.upmixPtr = UnsafeMutableRawPointer(Unmanaged.passUnretained(up).toOpaque())
-                selog("  OK  upmixer ready (\(mode.upmixChannels)ch, N=\(config.upmix.fftSize), "
+                selog("  OK  upmixer ready (\(mode.upmixChannels)ch, N=\(effectiveN), "
                       + "latency \(Int(config.upmix.latencyMS(sampleRate: captureRate).rounded())) ms)")
             }
             ctx.spatialMaxFrames = spatialMax
@@ -777,30 +778,12 @@ public final class SpatialEngine: @unchecked Sendable {
                 AudioUnitSetParameter(mixer, kParamDistance,  kAudioUnitScope_Input, e, AudioUnitParameterValue(dist), 0)
                 AudioUnitSetParameter(mixer, kParamGain,      kAudioUnitScope_Input, e, AudioUnitParameterValue(config.gain), 0)
             }
-        } else if config.sourceMode.isUpmix {
-            // Virtual speaker rig at the canonical angles; surroundSpread widens or
-            // narrows everything behind the listener. Bus 3 (LFE) stays unspatialized.
-            let n = config.sourceMode.upmixChannels
-            let spread = min(max(config.upmix.surroundSpread, 0.5), 1.3)
+        } else if config.sourceMode.isUpmix || config.sourceMode.isSurround {
+            // 6 (5.1) or 12 (7.1.4) virtual speakers at canonical Atmos_7_1_4 angles +
+            // bypassed LFE (bus 3). Identical bus geometry between native 7.1.4 and upmix.
+            let n = config.sourceMode.isUpmix ? config.sourceMode.upmixChannels : kAtmos714Channels
             var b = 0
             while b < n {
-                let e = AudioUnitElement(b)
-                AudioUnitSetParameter(mixer, kParamGain, kAudioUnitScope_Input, e, AudioUnitParameterValue(config.gain), 0)
-                if b != kAtmos714LFEChannel {
-                    let base = kAtmos714Azimuth[b]
-                    // Front L/R/C keep their angles; the surround/height ring scales.
-                    let az = (b <= 2) ? base : max(-179, min(179, base * spread))
-                    AudioUnitSetParameter(mixer, kParamAzimuth,   kAudioUnitScope_Input, e, AudioUnitParameterValue(az + config.azimuth), 0)
-                    AudioUnitSetParameter(mixer, kParamElevation, kAudioUnitScope_Input, e, AudioUnitParameterValue(kAtmos714Elevation[b] + config.elevation), 0)
-                    AudioUnitSetParameter(mixer, kParamDistance,  kAudioUnitScope_Input, e, AudioUnitParameterValue(dist), 0)
-                }
-                b += 1
-            }
-        } else if config.sourceMode.isSurround {
-            // 11 virtual speakers at canonical 7.1.4 angles + 1 bypassed LFE (bus 3).
-            // config.azimuth/elevation rotate the whole stage; distance/gain shared.
-            var b = 0
-            while b < kAtmos714Channels {
                 let e = AudioUnitElement(b)
                 AudioUnitSetParameter(mixer, kParamGain, kAudioUnitScope_Input, e, AudioUnitParameterValue(config.gain), 0)
                 if b != kAtmos714LFEChannel {
